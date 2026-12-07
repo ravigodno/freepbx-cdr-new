@@ -610,19 +610,23 @@ export async function bulkLookupDirectoryPhonesSql(rawPhones: unknown[], access:
     // cannot be skipped. Exact canonical comparison below rejects partial hits.
     const patterns = Array.from(new Set(missing.flatMap(phone => normalizeDirectoryLookupPhone(phone).variants)))
       .map(phone => phone.split('').join('[[:space:][:punct:]]*'));
-    const pattern = '(^|[^0-9])(' + patterns.join('|') + ')([^0-9]|$)';
-    const secondaryParams: any[] = [];
-    const secondaryAccess = accessClause(access, secondaryParams);
-    const secondaryRows = await queryPBXPulsDb(
-      `SELECT ${compactFields} FROM directory_contacts c WHERE ${secondaryAccess}
-       AND (c.phone2 REGEXP ? OR EXISTS (
-         SELECT 1 FROM directory_contact_metadata m WHERE m.contact_id=c.id
-         AND m.metadata_key IN ('phones','internalExtension','linkedExternalNumber')
-         AND COALESCE(m.metadata_json,m.metadata_value,m.value,'') REGEXP ?)) ORDER BY c.id`,
-      [...secondaryParams, pattern, pattern]
-    );
-    sqlQueryCount++;
-    for (const row of secondaryRows) candidates.set(String(row.id), row);
+    // MariaDB limits the size of the compiled regular expression.
+    const secondaryBatchSize = 20;
+    for (let offset = 0; offset < patterns.length; offset += secondaryBatchSize) {
+      const pattern = '(^|[^0-9])(' + patterns.slice(offset, offset + secondaryBatchSize).join('|') + ')([^0-9]|$)';
+      const secondaryParams: any[] = [];
+      const secondaryAccess = accessClause(access, secondaryParams);
+      const secondaryRows = await queryPBXPulsDb(
+        `SELECT ${compactFields} FROM directory_contacts c WHERE ${secondaryAccess}
+         AND (c.phone2 REGEXP ? OR EXISTS (
+           SELECT 1 FROM directory_contact_metadata m WHERE m.contact_id=c.id
+           AND m.metadata_key IN ('phones','internalExtension','linkedExternalNumber')
+           AND COALESCE(m.metadata_json,m.metadata_value,m.value,'') REGEXP ?)) ORDER BY c.id`,
+        [...secondaryParams, pattern, pattern]
+      );
+      sqlQueryCount++;
+      for (const row of secondaryRows) candidates.set(String(row.id), row);
+    }
   }
   const metadata = new Map<string, Record<string, any>>();
   const ids = Array.from(candidates.keys());

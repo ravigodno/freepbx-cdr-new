@@ -14,12 +14,17 @@ const metadata = [
 ];
 let secondaryOnly = false;
 const queries: string[] = [];
+const secondaryPatterns: string[] = [];
 (globalThis as any).__directoryTestQuery = async (sql: string, params: any[]) => {
   queries.push(sql);
   if (sql.includes('SELECT contact_id')) return metadata;
   assert(sql.includes('c.owner_user_id = ?'), 'Every contact query must enforce access');
   assert.equal(params[0], 'user1');
-  if (sql.includes('REGEXP')) return [employee];
+  if (sql.includes('REGEXP')) {
+    assert.equal(params[1], params[2], 'Both secondary fields use the same search pattern');
+    secondaryPatterns.push(params[1]);
+    return [employee];
+  }
   return secondaryOnly ? [] : [client];
 };
 try {
@@ -43,6 +48,17 @@ assert.equal(result.matches['1112233'], undefined, 'Partial suffix cannot identi
 secondaryOnly = true;
 const secondary = await lookup(['89161112233'], { privileged: false, userId: 'user1' });
 assert.equal(secondary.matches['79161112233'].name, employee.name, 'phone2 matches without opening directory');
+secondaryPatterns.length = 0;
+const bulkPhones = ['89161112233', ...Array.from({ length: 499 }, (_, index) => String(79990000000 + index))];
+const bulk = await lookup(bulkPhones, { privileged: false, userId: 'user1' }, 500);
+assert.equal(bulk.requested, 500);
+assert.equal(bulk.matches['79161112233'].name, employee.name, 'Secondary matches survive batching');
+assert(secondaryPatterns.length > 1, 'A full CDR batch must split the secondary lookup');
+for (const pattern of secondaryPatterns) {
+  const alternatives = pattern.slice('(^|[^0-9])('.length, -')([^0-9]|$)'.length).split('|');
+  assert(alternatives.length <= 20, 'Each MariaDB REGEXP must stay within the pattern budget');
+}
+assert.equal(bulk.sqlQueryCount, secondaryPatterns.length + 2, 'One primary and one deduplicated metadata query');
 const outgoing = buildCdrRowViewModel({ registryDirection: 'outgoing', callerExtension: '15', src: '74950000001', dst: '+79161112233', callerDirectoryContact: result.matches['15'], dstDirectoryContact: client }, []);
 assert.equal(outgoing.callerName, 'Сотрудник · 15');
 assert.equal(outgoing.calleeName, 'Клиент');
